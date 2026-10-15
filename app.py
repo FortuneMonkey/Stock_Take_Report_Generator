@@ -1911,10 +1911,6 @@ elif page == "tif_converter":
                                 disabled=not _HAS_PYPDF,
                                 help="Requires the pypdf package." if not _HAS_PYPDF else None)
 
-    if not _HAS_PYPDF:
-        st.warning("For large batches, install `pypdf` (`pip install pypdf`). Without it, each file is "
-                   "converted fully in memory and merging is unavailable.")
-
     if not tif_files:
         st.info("Upload one or more TIF files to get started.")
     else:
