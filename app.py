@@ -1,7 +1,7 @@
 import streamlit as st
 import openpyxl
 import pandas as pd
-import io, os, json, re, copy, zipfile
+import io, os, json, re, copy, zipfile, tempfile, shutil, gc
 from datetime import datetime, date
 from docx import Document
 from docx.shared import Pt, RGBColor, Cm
@@ -1267,6 +1267,13 @@ def pc_process_file(file_bytes: bytes, filename: str) -> bytes:
 # TIF → PDF CONVERTER
 # ══════════════════════════════════════════════════════════════════════════════
 Image.MAX_IMAGE_PIXELS = None   # scanned drawings can be very large
+try:
+    from pypdf import PdfWriter
+    _HAS_PYPDF = True
+except Exception:
+    _HAS_PYPDF = False
+
+TIF_ZIP_PART_LIMIT = 100 * 1024 * 1024   # keep each ZIP download under ~100 MB
 
 def tif_prepare_frame(frame):
     """Return an RGB / L / 1-bit copy of a TIFF frame that PDF can embed."""
@@ -1277,8 +1284,10 @@ def tif_prepare_frame(frame):
         bg = Image.new("RGB", rgba.size, (255, 255, 255))
         bg.paste(rgba, mask=rgba.split()[3])
         return bg
-    if frame.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
-        return frame.point(lambda x: x / 256).convert("L") if frame.mode.startswith("I;16") else frame.convert("L")
+    if frame.mode.startswith("I;16"):
+        return frame.point(lambda x: x / 256).convert("L")
+    if frame.mode in ("I", "F"):
+        return frame.convert("L")
     return frame.convert("RGB")          # P, CMYK, YCbCr, etc.
 
 def tif_save_pdf(pages, res=200.0, quality=85):
@@ -1292,24 +1301,66 @@ def tif_save_pdf(pages, res=200.0, quality=85):
                       resolution=res, quality=quality)
     return buf.getvalue()
 
-def tif_to_pdf_bytes(file_bytes: bytes, quality: int = 85, force_gray: bool = False):
-    """Convert a (multi-page) TIFF into one PDF. Returns (pdf_bytes, n_pages)."""
+def tif_to_pdf_file(file_bytes: bytes, out_path: str, quality: int = 85, force_gray: bool = False) -> int:
+    """Convert one TIFF to a PDF on disk, one page at a time so memory stays low.
+    Returns the page count."""
     img = Image.open(io.BytesIO(file_bytes))
     dpi = img.info.get("dpi", (200, 200))
     try:    res = float(dpi[0])
     except Exception: res = 200.0
     if res < 50: res = 200.0
 
-    pages = []
-    for frame in ImageSequence.Iterator(img):
-        pg = tif_prepare_frame(frame)
-        if force_gray and pg.mode == "RGB":
-            pg = pg.convert("L")
-        pages.append(pg)
-    if not pages:
-        raise ValueError("No image data found in file.")
+    n = 0
+    if _HAS_PYPDF:
+        writer = PdfWriter()
+        for frame in ImageSequence.Iterator(img):
+            pg = tif_prepare_frame(frame)
+            if force_gray and pg.mode == "RGB": pg = pg.convert("L")
+            writer.append(io.BytesIO(tif_save_pdf([pg], res, quality)))
+            del pg; n += 1
+        if n == 0: raise ValueError("No image data found in file.")
+        with open(out_path, "wb") as fh: writer.write(fh)
+        writer.close()
+    else:   # fallback: needs all pages in memory
+        pages = []
+        for frame in ImageSequence.Iterator(img):
+            pg = tif_prepare_frame(frame)
+            if force_gray and pg.mode == "RGB": pg = pg.convert("L")
+            pages.append(pg)
+        if not pages: raise ValueError("No image data found in file.")
+        n = len(pages)
+        with open(out_path, "wb") as fh: fh.write(tif_save_pdf(pages, res, quality))
+    img.close(); gc.collect()
+    return n
 
-    return tif_save_pdf(pages, res, quality), len(pages)
+def tif_merge_pdfs(paths, out_path):
+    w = PdfWriter()
+    for p in paths: w.append(p)
+    with open(out_path, "wb") as fh: w.write(fh)
+    w.close()
+
+def tif_build_zip_parts(files, workdir, base_name):
+    """files = [(name, path)]. Returns [(zip_name, zip_path)] each under TIF_ZIP_PART_LIMIT."""
+    parts, cur, cur_size = [], [], 0
+    for name, path in files:
+        sz = os.path.getsize(path)
+        if cur and cur_size + sz > TIF_ZIP_PART_LIMIT:
+            parts.append(cur); cur, cur_size = [], 0
+        cur.append((name, path)); cur_size += sz
+    if cur: parts.append(cur)
+    out = []
+    for i, grp in enumerate(parts, 1):
+        zname = f"{base_name}.zip" if len(parts) == 1 else f"{base_name}_part{i}of{len(parts)}.zip"
+        zpath = os.path.join(workdir, zname)
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as zf:   # PDFs are already compressed
+            for name, path in grp: zf.write(path, arcname=name)
+        out.append((zname, zpath))
+    return out
+
+def tif_cleanup():
+    old = st.session_state.get("tif_out")
+    if old and old.get("dir"): shutil.rmtree(old["dir"], ignore_errors=True)
+    st.session_state.tif_out = None
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UI
@@ -1838,6 +1889,8 @@ elif page == "tif_converter":
     st.caption("Convert TIF / TIFF images (including multi-page scans) to PDF.")
     st.divider()
 
+    if "tif_out" not in st.session_state: st.session_state.tif_out = None
+
     tif_files = st.file_uploader(
         "Upload TIF / TIFF file(s)",
         type=["tif", "tiff"],
@@ -1854,65 +1907,94 @@ elif page == "tif_converter":
         with c2:
             tif_gray = st.checkbox("Convert colour pages to greyscale", value=False,
                                    help="Smaller PDF if the scan doesn't need colour.")
-        tif_merge = st.checkbox("Merge all uploaded files into one PDF", value=False)
+        tif_merge = st.checkbox("Merge all uploaded files into one PDF", value=False,
+                                disabled=not _HAS_PYPDF,
+                                help="Requires the pypdf package." if not _HAS_PYPDF else None)
+
+    if not _HAS_PYPDF:
+        st.warning("For large batches, install `pypdf` (`pip install pypdf`). Without it, each file is "
+                   "converted fully in memory and merging is unavailable.")
 
     if not tif_files:
         st.info("Upload one or more TIF files to get started.")
     else:
-        st.markdown(f"**{len(tif_files)} file(s) ready to convert.**")
-        for f in tif_files:
-            try:
-                im = Image.open(io.BytesIO(f.getvalue()))
-                n = getattr(im, "n_frames", 1)
-                st.caption(f"📄 {f.name} — {im.size[0]}×{im.size[1]} px · {n} page(s) · mode {im.mode} · {round(len(f.getvalue())/1024):,} KB")
-            except Exception as e:
-                st.error(f"❌ {f.name}: cannot read file ({e})")
+        total_mb = sum(f.size for f in tif_files) / 1048576
+        st.markdown(f"**{len(tif_files)} file(s) ready · {total_mb:,.1f} MB total.**")
+        # lightweight list only — no image decoding on every rerun
+        st.dataframe(
+            pd.DataFrame({"File": [f.name for f in tif_files],
+                          "Size (MB)": [round(f.size / 1048576, 2) for f in tif_files]}),
+            use_container_width=True, hide_index=True, height=min(35 * len(tif_files) + 38, 300),
+        )
 
         st.divider()
         if st.button("🔄 Convert to PDF", type="primary", use_container_width=True, key="tif_convert_btn"):
-            results, errors = [], []
-            with st.spinner(f"Converting {len(tif_files)} file(s)…"):
-                if tif_merge:
-                    try:
-                        merged_pages = []
-                        for f in tif_files:
-                            im = Image.open(io.BytesIO(f.getvalue()))
-                            for fr in ImageSequence.Iterator(im):
-                                pg = tif_prepare_frame(fr)
-                                if tif_gray and pg.mode == "RGB": pg = pg.convert("L")
-                                merged_pages.append(pg)
-                        results.append((f"Merged_{date.today().strftime('%d-%b-%Y')}.pdf",
-                                        tif_save_pdf(merged_pages, 200.0, tif_quality), len(merged_pages)))
-                    except Exception as e:
-                        errors.append(("Merge", str(e)))
-                else:
-                    for f in tif_files:
-                        try:
-                            pdf, n = tif_to_pdf_bytes(f.getvalue(), tif_quality, tif_gray)
-                            results.append((os.path.splitext(f.name)[0] + ".pdf", pdf, n))
-                        except Exception as e:
-                            errors.append((f.name, str(e)))
+            tif_cleanup()
+            workdir = tempfile.mkdtemp(prefix="tif2pdf_")
+            done, errors = [], []          # done = (pdf_name, path, pages)
+            used_names = set()
+            bar = st.progress(0.0, text="Starting…")
+            total = len(tif_files)
 
-            for fname, err in errors:
+            for i, f in enumerate(tif_files, 1):
+                bar.progress((i - 1) / total, text=f"Converting {i}/{total}: {f.name}")
+                try:
+                    base = os.path.splitext(f.name)[0]
+                    name, k = base + ".pdf", 2
+                    while name.lower() in used_names:            # avoid duplicate names overwriting
+                        name = f"{base}_{k}.pdf"; k += 1
+                    used_names.add(name.lower())
+                    path = os.path.join(workdir, name)
+                    n = tif_to_pdf_file(f.getvalue(), path, tif_quality, tif_gray)
+                    done.append((name, path, n))
+                except Exception as e:
+                    errors.append((f.name, f"{type(e).__name__}: {e}"))
+                gc.collect()
+
+            if done and tif_merge and _HAS_PYPDF:
+                bar.progress(1.0, text="Merging…")
+                try:
+                    mname = f"Merged_{date.today().strftime('%d-%b-%Y')}.pdf"
+                    mpath = os.path.join(workdir, mname)
+                    tif_merge_pdfs([p for _, p, _ in done], mpath)
+                    mpages = sum(n for _, _, n in done)
+                    for _, p, _ in done: os.remove(p)
+                    done = [(mname, mpath, mpages)]
+                except Exception as e:
+                    errors.append(("Merge", f"{type(e).__name__}: {e}"))
+
+            zips = []
+            if len(done) > 1:
+                bar.progress(1.0, text="Creating ZIP…")
+                zips = tif_build_zip_parts([(n, p) for n, p, _ in done], workdir,
+                                           f"TIF_to_PDF_{date.today().strftime('%d-%b-%Y')}")
+            bar.empty()
+            st.session_state.tif_out = {"dir": workdir, "files": done, "zips": zips, "errors": errors}
+
+        # ── results (kept in session state, so downloading doesn't wipe them) ──
+        out = st.session_state.tif_out
+        if out:
+            for fname, err in out["errors"]:
                 st.error(f"❌ {fname}: {err}")
-
-            if results:
-                st.success(f"✅ {len(results)} PDF(s) created.")
-                if len(results) == 1:
-                    fname, pdf, n = results[0]
-                    st.download_button(f"⬇️ Download {fname}", data=pdf, file_name=fname,
+            files = [x for x in out["files"] if os.path.exists(x[1])]
+            if files:
+                st.success(f"✅ {len(files)} PDF(s) created.")
+                if len(files) == 1:
+                    fname, path, n = files[0]
+                    with open(path, "rb") as fh: data = fh.read()
+                    st.download_button(f"⬇️ Download {fname}", data=data, file_name=fname,
                                        mime="application/pdf", use_container_width=True, type="primary")
-                    st.caption(f"{n} page(s) · {round(len(pdf)/1024):,} KB")
+                    st.caption(f"{n} page(s) · {len(data)/1024:,.0f} KB")
                 else:
-                    zbuf = io.BytesIO()
-                    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
-                        for fname, pdf, _ in results:
-                            zf.writestr(fname, pdf)
-                    st.download_button(
-                        f"⬇️ Download all {len(results)} PDFs as ZIP", data=zbuf.getvalue(),
-                        file_name=f"TIF_to_PDF_{date.today().strftime('%d-%b-%Y')}.zip",
-                        mime="application/zip", use_container_width=True, type="primary")
-                    st.markdown("**Individual downloads:**")
-                    for i, (fname, pdf, n) in enumerate(results):
-                        st.download_button(f"⬇️ {fname}  ({n} pages)", data=pdf, file_name=fname,
-                                           mime="application/pdf", use_container_width=True, key=f"tif_dl_{i}")
+                    for zname, zpath in out["zips"]:
+                        with open(zpath, "rb") as fh: zdata = fh.read()
+                        label = f"⬇️ Download {zname}  ({len(zdata)/1048576:,.1f} MB)"
+                        st.download_button(label, data=zdata, file_name=zname, mime="application/zip",
+                                           use_container_width=True, type="primary", key=f"tif_zip_{zname}")
+                    if len(out["zips"]) > 1:
+                        st.caption("Large batch — split into several ZIPs to stay within the download size limit.")
+                    with st.expander(f"📄 Converted files ({len(files)})"):
+                        st.dataframe(pd.DataFrame({"PDF": [x[0] for x in files],
+                                                   "Pages": [x[2] for x in files],
+                                                   "Size (KB)": [round(os.path.getsize(x[1]) / 1024) for x in files]}),
+                                     use_container_width=True, hide_index=True)
