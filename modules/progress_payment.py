@@ -30,8 +30,10 @@ PP_DEFAULTS = {
     "reporting_date": None,       # None = today
     "period_text": None,          # None = auto from upload dates
     "pph_rate": 0.02,
+    # Code values (matched ignoring case and spaces: "Over Time" = "Overtime")
     "manpower_code": "Manpower",
-    "overtime_code": "Overtime",
+    "overtime_code": "Over Time",
+    "ot_transport_code": "Over Time Transport",
     "transport_code": "Transport Deduction",
     "account_codes": {"Material": 4519900031, "Adjustment": 5040160000, "Penalty": 5040160000},
     # signatures
@@ -46,7 +48,15 @@ PP_DEFAULTS = {
         "Soil Science":                {"acknowledged": "Marda Deta",       "approved": "Iswandi"},
     },
 }
+PP_OTHER_CODES = [("overtime_code", "Overtime Total"),
+                  ("ot_transport_code", "Overtime Transport Total"),
+                  ("transport_code", "Transport Deduction Total")]
 PP_CONFIG_FILE = data_path("pp_config.json")
+
+
+def pp_code_key(text):
+    """'Over Time ' / 'overtime' / 'OVER-TIME' -> 'overtime' (how Code values are compared)."""
+    return re.sub(r"[\s_\-]+", "", str(text).lower())
 # source sheets copied into the report, in this order (matched ignoring case/spaces)
 PP_SOURCE_SHEETS = ["upload", "Work Code", "Code", "Vendor", "Section"]
 
@@ -172,7 +182,7 @@ def pp_load(file_bytes):
     up["Trial Code"] = up["Trial Code"].fillna("").astype(str).str.strip()
     up["_code_raw"] = up["Code"].fillna("").astype(str)
     up["Code"] = up["_code_raw"].str.strip()
-    up["_code"] = up["Code"].str.lower()          # case-insensitive matching
+    up["_code"] = up["Code"].map(pp_code_key)      # ignore case and spaces
     up["Total"] = up["HK"] * (up["Rate"] + up["Transport"])
 
     warnings = []
@@ -187,7 +197,7 @@ def pp_load(file_bytes):
                         f"{', '.join(sorted(bad_wc.astype(str).unique()))}")
     up = up.dropna(subset=["Section", "Work Name"]).reset_index(drop=True)
     up.attrs["dropped"] = n_before - len(up)
-    known = {PP_DEFAULTS[k].lower() for k in ("manpower_code", "overtime_code", "transport_code")}
+    known = {pp_code_key(PP_DEFAULTS[k]) for k in ("manpower_code", "overtime_code", "ot_transport_code", "transport_code")}
     odd = sorted(set(up.loc[~up["_code"].isin(known), "Code"]))
     if odd:
         warnings.append(f"Rows with an unrecognised Code are not in any report: {', '.join(odd) or '(blank)'}")
@@ -202,7 +212,14 @@ def pp_period_text(up, cfg):
     return f"{start:%d-%b-%y} to {end:%d-%b-%y}"
 
 def _pp_rows(up, cfg, key):
-    return up[up["_code"] == cfg[key].lower()]
+    return up[up["_code"] == pp_code_key(cfg[key])]
+
+def _pp_code_literal(up, cfg, key):
+    """The exact Code text used in the upload sheet for this code (for SUMIFS), or None if it is
+    written in more than one way (then a SUMIFS on one spelling would miss rows -> use values)."""
+    raw = set(_pp_rows(up, cfg, key)["_code_raw"])
+    if len(raw) > 1: return None
+    return next(iter(raw)) if raw else cfg[key]
 
 def _pp_upload_formula_cols(up, header):
     """If the copied upload sheet can drive live SUMIFS formulas (like the template's SUMIF),
@@ -212,7 +229,6 @@ def _pp_upload_formula_cols(up, header):
     need = {"sec": "section name", "hk": "hk", "total": "total", "code": "code"}
     if not all(v in pos for v in need.values()): return None
     if up.attrs.get("dropped"): return None                            # SUMIFS would count skipped rows
-    if (up["_code_raw"] != up["Code"]).any(): return None              # stray spaces break SUMIFS
     raw = up["_raw_section"]
     if raw.notna().any() and (raw.astype(str).str.strip() != up["Section"].astype(str)).any(): return None
     return {k: pp_col(pos[v]) for k, v in need.items()}
@@ -245,7 +261,8 @@ def pp_build_mpp(wb, up, period, cfg, fcols, up_sheet):
     for s in sections:
         pp_put(ws, f"A{r}", s)
         pp_put(ws, f"D{r}", 1, fmt=PP_NUM0)
-        rate = (_pp_sumifs(fcols, up_sheet, "total", f"$A{r}", cfg["manpower_code"]) if fcols
+        lit = _pp_code_literal(up, cfg, "manpower_code")
+        rate = (_pp_sumifs(fcols, up_sheet, "total", f"$A{r}", lit) if fcols and lit
                 else float(mp.loc[mp["Section"] == s, "Total"].sum()))
         pp_put(ws, f"E{r}", rate, fmt=PP_NUM0)
         pp_put(ws, f"F{r}", f"=E{r}*D{r}", fmt=PP_NUM0)
@@ -301,12 +318,16 @@ def pp_build_cover(wb, up, period, sections, cfg, fcols, up_sheet):
     ws = wb.create_sheet("Cover HK")
     pp_info_block(ws, cfg, period, "contractor_rekap")
 
-    ws.merge_cells("A7:B7")
-    for col, t in zip("ACDEF", ("Section", "Total MD", "Rate", "Transport", "Total")):
-        pp_put(ws, f"{col}7", t, True, align="center")
-    pp_line(ws, 7, 1, 6, bottom=_T)
+    def header(row):
+        ws.merge_cells(f"A{row}:B{row}")
+        for col, t in zip("ACDEF", ("Section", "Total MD", "Rate", "Transport", "Total")):
+            pp_put(ws, f"{col}{row}", t, True, align="center")
+        pp_line(ws, row, 1, 6, bottom=_T)
 
-    def block(start, min_rows, label_total, key, names, bold_total):
+    def block(head_row, min_rows, label_total, key, names, bold_total):
+        """Header + one row per section + total row. Returns (total row, next free row)."""
+        header(head_row)
+        start = head_row + 1
         sub = _pp_rows(up, cfg, key)
         r = start
         for n in names:
@@ -315,7 +336,8 @@ def pp_build_cover(wb, up, period, sections, cfg, fcols, up_sheet):
             rate = float((x["HK"] * x["Rate"]).sum() / md) if md else 0        # HK-weighted average
             trans = float((x["HK"] * x["Transport"]).sum() / md) if md else 0
             pp_put(ws, f"A{r}", n)
-            md_val = _pp_sumifs(fcols, up_sheet, "hk", f"$A{r}", cfg[key]) if fcols else md
+            lit = _pp_code_literal(up, cfg, key)
+            md_val = _pp_sumifs(fcols, up_sheet, "hk", f"$A{r}", lit) if fcols and lit else md
             pp_put(ws, f"C{r}", md_val, fmt=PP_NUM1)
             pp_put(ws, f"D{r}", round(rate, 2), fmt=PP_NUM0); pp_put(ws, f"E{r}", round(trans, 2), fmt=PP_NUM0)
             pp_put(ws, f"F{r}", f"=C{r}*(D{r}+E{r})", fmt=PP_NUM0)
@@ -331,17 +353,32 @@ def pp_build_cover(wb, up, period, sections, cfg, fcols, up_sheet):
         pp_line(ws, t, 1, 2, top=_T)
         pp_put(ws, f"C{t}", f"=SUM(C{start}:C{end})", bold_total, PP_NUM1)
         pp_put(ws, f"F{t}", f"=SUM(F{start}:F{end})", bold_total, PP_NUM0)
-        return t + 2
+        return t, t + 2
 
-    nxt = block(8, 7, "Manpower Total", "manpower_code", sections, True)
-    ot = list(dict.fromkeys(_pp_rows(up, cfg, "overtime_code")["Section"]))
-    nxt = block(nxt, 6, "Overtime Total", "overtime_code", ot, False)
-    tr = list(dict.fromkeys(_pp_rows(up, cfg, "transport_code")["Section"]))
-    block(nxt, 6, "Transport Deduction Total", "transport_code", tr, False)
+    totals = []
+    t, nxt = block(7, 7, "Manpower Total", "manpower_code", sections, True)
+    totals.append(t)
+    for key, label in PP_OTHER_CODES:
+        names = list(dict.fromkeys(_pp_rows(up, cfg, key)["Section"]))
+        if key == "transport_code" and not names:
+            continue                     # Transport Deduction table only when the upload has such rows
+        t, nxt = block(nxt, 4, label, key, names, False)
+        totals.append(t)
+
+    # Grand Total = sum of every table's Total (IDR); boxed like Rekap Banding
+    g = nxt
+    ws.merge_cells(f"A{g}:B{g}")
+    pp_put(ws, f"A{g}", "Grand Total", True, align="right")
+    pp_put(ws, f"F{g}", "=" + "+".join(f"F{t}" for t in totals), True, PP_NUM0)
+    for c in range(1, 7):
+        ws.cell(g, c).font = PP_BOLD
+        ws.cell(g, c).border = PPBorder(top=_T, bottom=_T, left=_T if c == 1 else None, right=_T if c == 6 else None)
 
     for col, w in zip("ABCDEF", (28.0, 1.6, 12.6, 13.0, 12.1, 16.7)):
         ws.column_dimensions[col].width = w
     pp_page(ws, landscape=True, centered=True, left=0.7, right=0.7, top=0.75, bottom=0.75)
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 1          # Cover HK prints on one page
 
 # ── Rekap Hasil Kerja ─────────────────────────────────────────────────────────
 def pp_header_lines(ws, r0, section, period, cfg, value_col):
@@ -390,15 +427,43 @@ def pp_build_rekap(wb, up, period, sections, cfg):
     ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
 
 # ── Rekap Banding ─────────────────────────────────────────────────────────────
+def _pp_banding_rows(ws, r, rows, manpower):
+    """Write one row per upload line; returns the next free row."""
+    for _, row in rows.iterrows():
+        pp_put(ws, f"A{r}", row["Trial Code"] or None)
+        pp_put(ws, f"E{r}", row["Work Name"])
+        pp_put(ws, f"F{r}", row["UOM"] if pd.notna(row["UOM"]) else None, align="center")
+        pp_put(ws, f"G{r}", float(row["HK"]), align="center")
+        std = float(row["Standard"]) if pd.notna(row["Standard"]) else None
+        if manpower:
+            pp_put(ws, f"H{r}", float(row["Hasil"]), fmt=PP_NUM2, align="right")
+            pp_put(ws, f"J{r}", std, fmt=PP_NUM3, align="right")
+        else:                                           # overtime-type rows: plain numbers, like the template
+            pp_put(ws, f"H{r}", float(row["Hasil"]), align="right")
+            pp_put(ws, f"J{r}", std, align="right")
+        pp_put(ws, f"I{r}", f"=IFERROR(H{r}/G{r},0)", fmt=PP_NUM3, align="right")
+        pp_put(ws, f"K{r}", float(row["Rate"]), fmt=PP_NUM0)
+        pp_put(ws, f"L{r}", f"=K{r}*G{r}", fmt=PP_NUM0)
+        r += 1
+    pp_line(ws, r - 1, 1, 12, bottom=_T)
+    return r
+
+def _pp_by_trial(df):
+    return df.iloc[sorted(range(len(df)), key=lambda i: pp_excel_sort_key(df["Trial Code"].iloc[i]))]
+
 def pp_build_banding(wb, up, period, sections, cfg):
     ws = wb.create_sheet("Rekap Banding")
     mp = _pp_rows(up, cfg, "manpower_code").reset_index(drop=True)
+    other_keys = [pp_code_key(cfg[k]) for k, _ in PP_OTHER_CODES]
+    other = up[up["_code"].isin(other_keys)].reset_index(drop=True)
+    # sections with manpower first (MPP order), then sections that only have overtime-type rows
+    all_sections = list(dict.fromkeys(list(sections) + list(other["Section"])))
     heads = [("A", "Trial Code", "left"), ("C", "Comp. No.", "center"), ("D", "Area (ha)", "center"),
              ("E", "Work Name", "left"), ("F", "Unit", "center"), ("G", "HK", "center"), ("H", "Hasil", "center"),
              ("I", "Productivity", "center"), ("J", "Standard", "center"),
              ("K", "Total Piece Rate (IDR)", "center"), ("L", "Total MD (IDR)", "center")]
     r0 = 1
-    for s in sections:
+    for s in all_sections:
         pp_header_lines(ws, r0, s, period, cfg, "C")
         h = r0 + 9
         ws.merge_cells(f"A{h}:B{h}")
@@ -407,27 +472,38 @@ def pp_build_banding(wb, up, period, sections, cfg):
         ws[f"H{h}"].number_format = PP_NUM2
         pp_line(ws, h, 1, 12, bottom=_T)
         ws.row_dimensions[h].height = 30
-        x = mp[mp["Section"] == s]
-        x = x.iloc[sorted(range(len(x)), key=lambda i: pp_excel_sort_key(x["Trial Code"].iloc[i]))]
+
+        x = _pp_by_trial(mp[mp["Section"] == s])
+        # overtime-type rows: in code order (Over Time, Over Time Transport, ...), then by trial code
+        o = other[other["Section"] == s]
+        o = pd.concat([_pp_by_trial(o[o["_code"] == k]) for k in other_keys]) if len(o) else o
         r = h + 1
-        for _, row in x.iterrows():
-            pp_put(ws, f"A{r}", row["Trial Code"] or None)
-            pp_put(ws, f"E{r}", row["Work Name"])
-            pp_put(ws, f"F{r}", row["UOM"] if pd.notna(row["UOM"]) else None, align="center")
-            pp_put(ws, f"G{r}", float(row["HK"]), align="center")
-            pp_put(ws, f"H{r}", float(row["Hasil"]), fmt=PP_NUM2, align="right")
-            pp_put(ws, f"I{r}", f"=IFERROR(H{r}/G{r},0)", fmt=PP_NUM3, align="right")
-            pp_put(ws, f"J{r}", float(row["Standard"]) if pd.notna(row["Standard"]) else None, fmt=PP_NUM3, align="right")
-            pp_put(ws, f"K{r}", float(row["Rate"]), fmt=PP_NUM0)
-            pp_put(ws, f"L{r}", f"=K{r}*G{r}", fmt=PP_NUM0)
+        totals = []
+        if len(x) or not len(o):
+            r = _pp_banding_rows(ws, r, x, manpower=True)
+            pp_put(ws, f"A{r}", "Total" if len(o) else "Grand Total", True)
+            pp_put(ws, f"G{r}", f"=SUM(G{h+1}:G{r-1})", True, PP_NUM2)
+            pp_put(ws, f"L{r}", f"=SUM(L{h+1}:L{r-1})", True, PP_NUM0)
+            totals.append(f"L{r}")
+            r += 2 if len(o) else 1
+        if len(o):
+            first = r
+            r = _pp_banding_rows(ws, r, o, manpower=False)
+            pp_put(ws, f"A{r}", "Total", True)
+            pp_put(ws, f"L{r}", f"=SUM(L{first}:L{r-1})", True, PP_NUM0)
+            totals.append(f"L{r}")
+            r += 2
+            # boxed Grand Total = manpower total + overtime-type total
+            pp_put(ws, f"A{r}", "Grand Total", True)
+            pp_put(ws, f"L{r}", "=" + "+".join(totals), True, PP_NUM0)
+            for c in range(1, 13):
+                ws.cell(r, c).font = PP_BOLD
+                ws.cell(r, c).border = PPBorder(top=_T, bottom=_T, left=_T if c == 1 else None,
+                                                right=_T if c == 12 else None)
             r += 1
-        pp_line(ws, r - 1, 1, 12, bottom=_T)
-        pp_put(ws, f"A{r}", "Grand Total", True)
-        pp_put(ws, f"G{r}", f"=SUM(G{h+1}:G{r-1})", True, PP_NUM2)
-        pp_put(ws, f"L{r}", f"=SUM(L{h+1}:L{r-1})", True, PP_NUM0)
-        r0 += max(32, r - r0 + 3)               # template: a new section every 32 rows
+        r0 += max(32, r - r0 + 2)               # template: a new section every 32 rows
         ws.row_breaks.append(PPBreak(id=r0 - 2))
-    for col, w in {"A": 12.3, "C": 8.0, "D": 6.9, "E": 45.1, "H": 11.9, "I": 11.9, "K": 15.6, "L": 14.3}.items():
+    for col, w in {"A": 12.3, "C": 8.0, "D": 6.9, "E": 45.1, "H": 11.9, "I": 11.9, "J": 10.57, "K": 15.6, "L": 14.3}.items():
         ws.column_dimensions[col].width = w
     pp_page(ws, landscape=True, centered=True, left=0.709, right=0.709, scale=80)
 
@@ -474,11 +550,22 @@ def pp_copy_source_sheets(wb, src, src_vals):
             t.column_dimensions[k].hidden = d.hidden
         for k, d in s.row_dimensions.items():
             if d.height: t.row_dimensions[k].height = d.height
-        t.freeze_panes = s.freeze_panes
+        _pp_copy_view(s, t)
         if s.auto_filter.ref: t.auto_filter.ref = s.auto_filter.ref
         if s.sheet_properties.tabColor is not None:
             t.sheet_properties.tabColor = copy.copy(s.sheet_properties.tabColor)
     return copied, missing
+
+def _pp_copy_view(s, t):
+    """Copy frozen rows/columns and zoom. openpyxl's `freeze_panes` returns the pane's scroll position
+    (topLeftCell), which is wrong when the sheet was saved scrolled down — use xSplit/ySplit instead."""
+    sv = s.sheet_view
+    if sv.zoomScale: t.sheet_view.zoomScale = sv.zoomScale
+    pane = sv.pane
+    if pane is not None and pane.state in ("frozen", "frozenSplit"):
+        cols, rows = int(pane.xSplit or 0), int(pane.ySplit or 0)
+        if cols or rows:
+            t.freeze_panes = f"{pp_col(cols + 1)}{rows + 1}"
 
 # ── main entry ────────────────────────────────────────────────────────────────
 def pp_generate(file_bytes, up, cfg):
@@ -538,7 +625,7 @@ def _settings(pp_cfg, up):
         sec_names = list(pp_cfg["section_signers"].keys())
         mp_secs = []
         if up is not None:
-            mp_secs = list(dict.fromkeys(up.loc[up["_code"] == pp_cfg["manpower_code"].lower(), "Section"]))
+            mp_secs = list(dict.fromkeys(up.loc[up["_code"] == pp_code_key(pp_cfg["manpower_code"]), "Section"]))
             sec_names = mp_secs + [s for s in sec_names if s not in mp_secs]
         sig_df = pd.DataFrame([{"Section": s,
                                 "Acknowledged by": pp_cfg["section_signers"].get(s, {}).get("acknowledged", ""),
@@ -559,7 +646,7 @@ def _settings(pp_cfg, up):
 
 
 def _summary(up, pp_cfg, sections, period):
-    mp = up[up["_code"] == pp_cfg["manpower_code"].lower()]
+    mp = up[up["_code"] == pp_code_key(pp_cfg["manpower_code"])]
     mp_total = float(mp["Total"].sum())
     pph = mp_total * pp_cfg["pph_rate"]
     m1, m2, m3, m4 = st.columns(4)
@@ -577,9 +664,9 @@ def _summary(up, pp_cfg, sections, period):
     st.dataframe(prev.style.format({"Total MD": "{:,.2f}", "Work Value (IDR)": "{:,.0f}",
                                     pcol: "{:,.0f}", "Payment (IDR)": "{:,.0f}"}),
                  use_container_width=True, hide_index=True)
-    other = up[up["_code"] != pp_cfg["manpower_code"].lower()]
+    other = up[up["_code"] != pp_code_key(pp_cfg["manpower_code"])]
     if not other.empty:
-        with st.expander("Overtime / Transport Deduction rows", expanded=False):
+        with st.expander("Over Time / Over Time Transport / Transport Deduction rows", expanded=False):
             st.dataframe(other.groupby(["Code", "Section"], sort=False)
                               .agg(**{"Total MD": ("HK", "sum"), "Total (IDR)": ("Total", "sum")}).reset_index(),
                          use_container_width=True, hide_index=True)
