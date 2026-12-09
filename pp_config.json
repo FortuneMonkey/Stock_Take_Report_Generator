@@ -1,0 +1,26 @@
+{
+  "contractor_mpp": "Koperasi Kuantan Madani",
+  "contractor_rekap": "Koperasi Kuantan Madani, PT",
+  "department": "APRIL Fiber Research and Development",
+  "contract_number": "Approve RFC",
+  "po_number": 9000883012,
+  "pph_rate": 0.02,
+  "mpp_prepared": "Jessika Sembiring",
+  "mpp_checked": "Susanna Chitraresmi",
+  "mpp_approved": "Alvaro J. Duran S.",
+  "rekap_prepared": "Jessika Sembiring",
+  "section_signers": {
+    "Eucalyptus Silviculture": {
+      "acknowledged": "",
+      "approved": "Iswandi"
+    },
+    "Eucalyptus Tree Improvement": {
+      "acknowledged": "Hanar Prasetyo Aji",
+      "approved": "M. Yuliarto"
+    },
+    "Soil Science": {
+      "acknowledged": "Marda Deta",
+      "approved": "Iswandi"
+    }
+  }
+}
