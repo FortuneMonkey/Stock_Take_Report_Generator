@@ -214,6 +214,12 @@ def pp_period_text(up, cfg):
 def _pp_rows(up, cfg, key):
     return up[up["_code"] == pp_code_key(cfg[key])]
 
+PP_BILLED_KEYS = ["manpower_code"] + [k for k, _ in PP_OTHER_CODES]
+
+def _pp_billed(up, cfg):
+    """Rows that are paid through the MPP: Manpower + every Cover HK code (= Cover HK Grand Total)."""
+    return up[up["_code"].isin([pp_code_key(cfg[k]) for k in PP_BILLED_KEYS])]
+
 def _pp_code_literal(up, cfg, key):
     """The exact Code text used in the upload sheet for this code (for SUMIFS), or None if it is
     written in more than one way (then a SUMIFS on one spelling would miss rows -> use values)."""
@@ -255,15 +261,23 @@ def pp_build_mpp(wb, up, period, cfg, fcols, up_sheet):
     pp_put(ws, "K9", "Penalty", True, align="center", wrap=True)
     pp_line(ws, 8, 1, 12, top=_T); pp_line(ws, 9, 1, 12, bottom=_T); pp_line(ws, 8, 10, 11, bottom=_T)
 
+    # MPP bills Manpower + Over Time + Over Time Transport (+ Transport Deduction) per section,
+    # so its Total equals the Cover HK Grand Total.
     mp = _pp_rows(up, cfg, "manpower_code")
-    sections = list(dict.fromkeys(mp["Section"]))
+    sections = list(dict.fromkeys(mp["Section"]))              # manpower sections (used by the other sheets)
+    billed = _pp_billed(up, cfg)
+    mpp_sections = list(dict.fromkeys(sections + list(billed["Section"])))
+    present = [k for k in PP_BILLED_KEYS if len(_pp_rows(up, cfg, k))]
+    lits = [_pp_code_literal(up, cfg, k) for k in present]
     first = r = 10
-    for s in sections:
+    for s in mpp_sections:
         pp_put(ws, f"A{r}", s)
         pp_put(ws, f"D{r}", 1, fmt=PP_NUM0)
-        lit = _pp_code_literal(up, cfg, "manpower_code")
-        rate = (_pp_sumifs(fcols, up_sheet, "total", f"$A{r}", lit) if fcols and lit
-                else float(mp.loc[mp["Section"] == s, "Total"].sum()))
+        if fcols and all(lits):              # live formula: one SUMIFS per code, like the template's SUMIF
+            rate = "+".join(_pp_sumifs(fcols, up_sheet, "total", f"$A{r}", lit)[1:] for lit in lits)
+            rate = "=" + rate
+        else:
+            rate = float(billed.loc[billed["Section"] == s, "Total"].sum())
         pp_put(ws, f"E{r}", rate, fmt=PP_NUM0)
         pp_put(ws, f"F{r}", f"=E{r}*D{r}", fmt=PP_NUM0)
         pp_put(ws, f"G{r}", 0, fmt=PP_NUM0); pp_put(ws, f"H{r}", 0, fmt=PP_NUM0)
@@ -646,7 +660,7 @@ def _settings(pp_cfg, up):
 
 
 def _summary(up, pp_cfg, sections, period):
-    mp = up[up["_code"] == pp_code_key(pp_cfg["manpower_code"])]
+    mp = _pp_billed(up, pp_cfg)          # same rows as the MPP total
     mp_total = float(mp["Total"].sum())
     pph = mp_total * pp_cfg["pph_rate"]
     m1, m2, m3, m4 = st.columns(4)
@@ -657,11 +671,12 @@ def _summary(up, pp_cfg, sections, period):
     st.caption(f"Work period: **{period or '—'}**")
 
     pcol = f"PPh {pp_cfg['pph_rate']*100:g}%"
-    prev = (mp.groupby("Section", sort=False)
-              .agg(**{"Total MD": ("HK", "sum"), "Work Value (IDR)": ("Total", "sum")}).reset_index())
+    prev = mp.groupby("Section", sort=False).agg(**{"Work Value (IDR)": ("Total", "sum")}).reset_index()
+    man = up[up["_code"] == pp_code_key(pp_cfg["manpower_code"])]
+    prev.insert(1, "Manpower MD", prev["Section"].map(man.groupby("Section")["HK"].sum()).fillna(0))
     prev[pcol] = prev["Work Value (IDR)"] * pp_cfg["pph_rate"]
     prev["Payment (IDR)"] = prev["Work Value (IDR)"] - prev[pcol]
-    st.dataframe(prev.style.format({"Total MD": "{:,.2f}", "Work Value (IDR)": "{:,.0f}",
+    st.dataframe(prev.style.format({"Manpower MD": "{:,.2f}", "Work Value (IDR)": "{:,.0f}",
                                     pcol: "{:,.0f}", "Payment (IDR)": "{:,.0f}"}),
                  use_container_width=True, hide_index=True)
     other = up[up["_code"] != pp_code_key(pp_cfg["manpower_code"])]
